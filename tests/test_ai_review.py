@@ -76,6 +76,17 @@ def mistral_ok(review: dict[str, Any], finish: str = "stop") -> tuple:
     )
 
 
+def anthropic_ok(review: dict[str, Any], stop: str = "end_turn") -> tuple:
+    return resp(
+        200,
+        {
+            "stop_reason": stop,
+            "content": [{"type": "thinking", "thinking": ""}, {"type": "text", "text": json.dumps(review)}],
+            "usage": {"input_tokens": 4321, "output_tokens": 65},
+        },
+    )
+
+
 class FakeHttp:
     """Routes requests to handlers; records every call. Handlers may return a
     response tuple, a list of them (consumed in order), or raise."""
@@ -270,6 +281,50 @@ class TestConfig(unittest.TestCase):
     def test_custom_labels(self) -> None:
         cfg = ar.parse_config(CONFIG.replace("reference = true", 'labels = ["A", "B", "C", "D"]'))
         self.assertEqual(cfg.sections[1].labels, ("A", "B", "C", "D"))
+
+
+class TestReviewers(unittest.TestCase):
+    def test_mistral_is_the_default_provider(self) -> None:
+        cfg = ar.parse_config(CONFIG)
+        self.assertEqual((cfg.provider, cfg.model, cfg.effort), ("mistral", "mistral-large-2512", ""))
+
+    def test_anthropic_defaults_without_a_table(self) -> None:
+        cfg = ar.parse_config(CONFIG, provider="anthropic")
+        self.assertEqual((cfg.provider, cfg.model), ("anthropic", "claude-opus-5-5"))
+        self.assertEqual(cfg.context_tokens, 1_000_000)
+        self.assertEqual(cfg.max_output_tokens, 32_000)
+
+    def test_anthropic_table(self) -> None:
+        table = 'model = "claude-fable-5-2"\neffort = "high"\ncontext_tokens = 300_000\n'
+        text = CONFIG + "\n[reviewers.anthropic]\n" + table
+        cfg = ar.parse_config(text, provider="anthropic")
+        self.assertEqual((cfg.model, cfg.effort, cfg.context_tokens), ("claude-fable-5-2", "high", 300_000))
+        # the Mistral run of the same config is unaffected
+        self.assertEqual(ar.parse_config(text).model, "mistral-large-2512")
+
+    def test_mistral_table_instead_of_top_level(self) -> None:
+        text = CONFIG.replace('model = "mistral-large-2512"\n', "", 1)
+        text += '\n[reviewers.mistral]\nmodel = "x"\ncontext_tokens = 128_000\n'
+        cfg = ar.parse_config(text)
+        self.assertEqual((cfg.model, cfg.context_tokens), ("x", 128_000))
+
+    def test_errors(self) -> None:
+        cases = {
+            "set both": CONFIG + '\n[reviewers.mistral]\nmodel = "mistral-large-2512"\n',
+            "unknown key": CONFIG + "\n[reviewers.anthropic]\nmodle = 1\n",
+            r"unknown key\(s\) in \[reviewers\]": CONFIG + '\n[reviewers.openai]\nmodel = "x"\n',
+            "effort is for": CONFIG + '\n[reviewers.anthropic]\neffort = "huge"\n',
+            "not known": CONFIG + '\n[reviewers.anthropic]\nmodel = "claude-future"\n',
+        }
+        for match, text in cases.items():
+            # every provider's run reports a bad table, not only the one it uses
+            for provider in ar.PROVIDERS:
+                with self.subTest(match, provider=provider), self.assertRaisesRegex(ar.ReviewError, match):
+                    ar.parse_config(text, provider=provider)
+        with self.assertRaisesRegex(ar.ReviewError, "effort is for"):
+            ar.parse_config(CONFIG + '\n[reviewers.mistral]\neffort = "high"\n')
+        with self.assertRaisesRegex(ar.ReviewError, "unknown provider"):
+            ar.parse_config(CONFIG, provider="openai")
 
 
 class TestPrompt(Base):
@@ -649,6 +704,80 @@ class TestMistral(Base):
                     self.call()
 
 
+class TestAnthropic(Base):
+    def setUp(self) -> None:
+        super().setUp()
+        self.cfg = ar.parse_config(
+            CONFIG + '\n[reviewers.anthropic]\neffort = "high"\n', provider="anthropic"
+        )
+        self.review = {"summary": "ok", "security": [], "spec": [], "surprises": []}
+
+    def call(self) -> ar.Reply:
+        return ar.call_model(self.cfg, "k", "sys", "user")
+
+    def test_request_shape_and_parsed_reply(self) -> None:
+        self.http.on("POST", ar.ANTHROPIC_URL, anthropic_ok(self.review))
+        reply = self.call()
+        self.assertEqual(reply.review, self.review)
+        self.assertEqual((reply.prompt_tokens, reply.completion_tokens), (4321, 65))
+        [(_, url, headers, data)] = self.http.calls
+        self.assertEqual(url, ar.ANTHROPIC_URL)
+        self.assertEqual(headers["x-api-key"], "k")
+        self.assertEqual(headers["anthropic-version"], ar.ANTHROPIC_VERSION)
+        self.assertNotIn("Authorization", headers)
+        sent = json.loads(data or b"")
+        self.assertEqual(sent["model"], "claude-opus-5-5")
+        self.assertEqual(sent["system"], "sys")
+        self.assertEqual(sent["messages"], [{"role": "user", "content": "user"}])
+        self.assertEqual(sent["max_tokens"], 32_000)
+        self.assertNotIn("temperature", sent)
+        self.assertEqual(sent["output_config"]["effort"], "high")
+        schema = sent["output_config"]["format"]["schema"]
+        self.assertEqual(sent["output_config"]["format"]["type"], "json_schema")
+        self.assertEqual(schema["required"], ["summary", "security", "spec", "surprises"])
+        self.assertFalse(schema["additionalProperties"])
+        finding = schema["properties"]["spec"]["items"]
+        self.assertEqual(finding["properties"]["severity"]["enum"], ["P0", "P1", "P2", "P3"])
+        self.assertFalse(finding["additionalProperties"])
+
+    def test_no_effort_sent_when_not_configured(self) -> None:
+        self.cfg = ar.parse_config(CONFIG, provider="anthropic")
+        self.http.on("POST", ar.ANTHROPIC_URL, anthropic_ok(self.review))
+        self.call()
+        self.assertNotIn("effort", json.loads(self.http.calls[0][3] or b"")["output_config"])
+
+    def test_cut_off_and_refusal(self) -> None:
+        for stop, match in (
+            ("max_tokens", "cut off"),
+            ("model_context_window_exceeded", "cut off"),
+            ("refusal", "declined"),
+        ):
+            with self.subTest(stop):
+                self.http.on("POST", ar.ANTHROPIC_URL, anthropic_ok(self.review, stop))
+                with self.assertRaisesRegex(ar.ReviewError, match):
+                    self.call()
+
+    def test_overloaded_retried_once(self) -> None:
+        self.http.on("POST", ar.ANTHROPIC_URL, [resp(529, "overloaded"), anthropic_ok(self.review)])
+        self.assertEqual(self.call().review, self.review)
+        self.assertEqual(len(self.http.calls), 2)
+
+    def test_errors(self) -> None:
+        cases = [
+            (resp(401, "no"), "ANTHROPIC_API_KEY is missing"),
+            (resp(404, "model"), "unknown model"),
+            (resp(200, "not json"), "Claude returned an unparseable response"),
+            (resp(200, {"content": "x"}), "unparseable response"),
+            (resp(200, {"content": [{"type": "text", "text": "nope"}]}), "unparseable review"),
+            (resp(200, {"content": [{"type": "text", "text": "[1]"}]}), "not an object"),
+        ]
+        for out, match in cases:
+            with self.subTest(match):
+                self.http.on("POST", ar.ANTHROPIC_URL, out)
+                with self.assertRaisesRegex(ar.ReviewError, match):
+                    self.call()
+
+
 class TestRender(Base):
     EVIDENCE = (
         "### DIFF: a.py (modified, +1/-1)\n-q = 'x'\n+query = f\"SELECT * FROM t WHERE id={uid}\"\n"
@@ -681,7 +810,7 @@ class TestRender(Base):
                 "surprises": [],
             }
         )
-        self.assertTrue(body.startswith("<!-- demo-ai-review -->\n## 🤖 AI review -- `hhhhhhh`"))
+        self.assertTrue(body.startswith("<!-- demo-ai-review -->\n## 🤖 AI review (Mistral) -- `hhhhhhh`"))
         self.assertIn("**Verdict:** 🔴 `request_changes` (1 × P0, 1 × P1, 1 × P2, 1 × P3)", body)
         self.assertNotIn("was P0", body)
         self.assertIn("- `P0 · Critical` **a.py:3** -- sql injection", body)
@@ -755,9 +884,23 @@ class TestRender(Base):
 
     def test_skip_comment(self) -> None:
         body = ar.render_skip(REPO, ar.Skip(HEAD, "too big"), ar.Notices(["n1"]))
-        self.assertTrue(body.startswith("<!-- demo-ai-review -->\n## 🤖 AI review skipped -- `hhhhhhh`"))
+        self.assertTrue(
+            body.startswith("<!-- demo-ai-review -->\n## 🤖 AI review (Mistral) skipped -- `hhhhhhh`")
+        )
         self.assertIn("No review: too big.", body)
         self.assertIn("- n1", body)
+
+    def test_each_provider_has_its_own_marker_heading_and_footer(self) -> None:
+        self.assertEqual(ar.marker(REPO, "anthropic"), "<!-- demo-ai-review-anthropic -->")
+        self.assertFalse(ar.marker(REPO, "anthropic").startswith(ar.marker(REPO)))
+        self.cfg = ar.parse_config(CONFIG, provider="anthropic")
+        body = self.render({"summary": "s"})
+        self.assertTrue(body.startswith("<!-- demo-ai-review-anthropic -->\n## 🤖 AI review (Claude) -- "))
+        self.assertIn("with Claude (`claude-opus-5-5`, 10 in / 2 out tokens)", body)
+        skip = ar.render_skip(REPO, ar.Skip(HEAD, "too big"), ar.Notices(), "anthropic")
+        self.assertTrue(
+            skip.startswith("<!-- demo-ai-review-anthropic -->\n## 🤖 AI review (Claude) skipped")
+        )
 
 
 class TestPostComment(Base):
@@ -786,6 +929,12 @@ class TestPostComment(Base):
         [(method, url, _)] = self.posted()
         self.assertEqual(method, "PATCH")
         self.assertTrue(url.endswith("/issues/comments/3"))
+
+    def test_providers_do_not_overwrite_each_other(self) -> None:
+        self.serve_pr([], comments=[self.comment(1, ar.BOT_LOGIN, "<!-- demo-ai-review -->\nmistral")])
+        ar.post_comment(self.gh, 7, "<!-- demo-ai-review-anthropic -->\nclaude", "anthropic")
+        [(method, _, _)] = self.posted()
+        self.assertEqual(method, "POST")
 
 
 class TestRun(Base):
@@ -835,9 +984,29 @@ class TestRun(Base):
         self.assertEqual(self.posted(), [])
         self.assertFalse(any(u == ar.MISTRAL_URL for _, u, _, _ in self.http.calls))
 
-    def test_missing_mistral_key_fails_outside_dry_run(self) -> None:
-        with self.assertRaisesRegex(ar.ReviewError, "MISTRAL_API_KEY is not set"):
-            self.run_cli([])
+    def test_missing_key_skips_quietly(self) -> None:
+        for provider, argv in (("Mistral", []), ("Claude", ["--provider", "anthropic"])):
+            with self.subTest(provider):
+                self.http.calls.clear()
+                out = self.run_cli(argv)
+                self.assertIn("::notice::ai-review: no", out)
+                self.assertIn(f"the {provider} review is off", out)
+                self.assertEqual(self.http.calls, [])  # nothing fetched, nothing posted
+
+    def test_full_run_with_claude(self) -> None:
+        self.http.on("POST", ar.ANTHROPIC_URL, anthropic_ok(self.review))
+        out = self.run_cli([], {"ANTHROPIC_API_KEY": "k", "AI_REVIEW_PROVIDER": "anthropic"})
+        self.assertIn("review posted on PR #7", out)
+        self.assertFalse(any(u == ar.MISTRAL_URL for _, u, _, _ in self.http.calls))
+        [(method, _, payload)] = self.posted()
+        self.assertEqual(method, "POST")
+        self.assertTrue(payload["body"].startswith("<!-- demo-ai-review-anthropic -->"))
+        sent = json.loads(next(d for m, u, _, d in self.http.calls if u == ar.ANTHROPIC_URL) or b"")
+        self.assertIn("'demo', a test project.", sent["system"])
+
+    def test_unknown_provider_fails(self) -> None:
+        with self.assertRaisesRegex(ar.ReviewError, "unknown provider"):
+            self.run_cli([], {"AI_REVIEW_PROVIDER": "openai"})
 
     def test_missing_env(self) -> None:
         with self.assertRaisesRegex(ar.ReviewError, "GITHUB_TOKEN"):
@@ -882,7 +1051,7 @@ class TestRun(Base):
         out = self.run_cli([], {"MISTRAL_API_KEY": "k"})
         self.assertIn("skipped", out)
         [(_, _, payload)] = self.posted()
-        self.assertIn("AI review skipped", payload["body"])
+        self.assertIn("AI review (Mistral) skipped", payload["body"])
         self.assertFalse(any(u == ar.MISTRAL_URL for _, u, _, _ in self.http.calls))
 
     def test_main_turns_review_error_into_annotation(self) -> None:

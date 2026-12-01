@@ -1,7 +1,7 @@
 [project]
 name = "ai-review"
-version = "1.2.0"
-description = "AI pull-request review with the Mistral API (GitHub composite action)"
+version = "1.3.0"
+description = "AI pull-request review with Mistral or Claude (GitHub composite action)"
 requires-python = ">=3.11"
 
 [tool.ruff]

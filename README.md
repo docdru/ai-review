@@ -1,7 +1,7 @@
 # ai-review
 
-Automated AI review of pull requests with the Mistral API, as a GitHub
-composite action. One implementation for all repositories; each repository
+Automated AI review of pull requests with Mistral or Claude (Anthropic), as
+a GitHub composite action. One implementation for all repositories; each repository
 describes what matters to it in `.github/ai-review.toml`.
 
 The review is posted as **one PR comment**, updated on every push. It is
@@ -22,6 +22,9 @@ advisory: not a required check, and its findings should be verified.
 - **Safe by construction.** The action never checks out or runs PR code, its
   instructions come from the base branch, and text that tries to steer the
   review is reported instead of followed.
+- **More than one reviewer, if you want.** Mistral and Claude can review the
+  same PR side by side, each in its own comment. A reviewer is switched on by
+  adding its API key as a secret; without a key it stays off.
 - **No silent gaps.** Truncated context, missing documents and skipped PRs
   are stated in the comment; errors fail the run.
 
@@ -37,7 +40,7 @@ advisory: not a required check, and its findings should be verified.
    outputs. Generated and binary files are listed by name only.
 3. Optionally adds **related context**: unchanged files that help judge the
    change (see [Related context](#related-context)).
-4. Sends it to Mistral and asks for findings per configured section, plus a
+4. Sends it to the model (Mistral or Claude) and asks for findings per configured section, plus a
    built-in "Surprising changes" section.
 5. Posts or updates the comment: findings sorted by severity, minor ones
    folded away, a verdict computed from the findings, context notices, the
@@ -67,14 +70,19 @@ shown as P1 (marked "was P0"), so one invented finding can't block a PR.
 
 ## Setup in a repository
 
-1. Add the repository secret `MISTRAL_API_KEY`
-   (*Settings → Secrets and variables → Actions*).
+1. Add the repository secret of each reviewer you want
+   (*Settings → Secrets and variables → Actions*): `MISTRAL_API_KEY` for
+   Mistral, `ANTHROPIC_API_KEY` for Claude, or both.
 2. Copy [`examples/ai-review.yml`](examples/ai-review.yml) to
    `.github/workflows/ai-review.yml` and pin `docdru/ai-review` to a release
    commit SHA. Keep the `github-actions` ecosystem in `dependabot.yml`, so
    upgrades arrive as PRs.
 3. Copy [`examples/ai-review.toml`](examples/ai-review.toml) to
    `.github/ai-review.toml` and describe the project.
+
+The example workflow runs one job per provider. A job whose key is not set
+ends green with a notice ("the Claude review is off") and posts nothing, so the
+same workflow file fits every repository.
 
 Runs for non-draft PRs from branches in the repository by authors with write
 access; fork, bot and draft PRs are skipped. Mark a draft "Ready for review"
@@ -84,7 +92,9 @@ to trigger it.
 
 | Input | Default | |
 |---|---|---|
-| `mistral-api-key` | – (required) | pass `${{ secrets.MISTRAL_API_KEY }}` |
+| `provider` | `mistral` | `mistral` or `anthropic`: which reviewer this step runs |
+| `mistral-api-key` | `""` | pass `${{ secrets.MISTRAL_API_KEY }}`; empty = Mistral review off |
+| `anthropic-api-key` | `""` | pass `${{ secrets.ANTHROPIC_API_KEY }}`; empty = Claude review off |
 | `github-token` | `${{ github.token }}` | needs `contents: read`, `pull-requests: write` |
 | `config` | `.github/ai-review.toml` | path in the calling repository |
 
@@ -100,6 +110,8 @@ Unknown keys are errors, so typos fail loudly.
 | `model` | `mistral-large-2512` | pinned Mistral model |
 | `context_tokens` | known per model | context window; required for models the action doesn't know |
 | `max_output_tokens` | `8192` | room for the reply |
+| `[reviewers.anthropic]` | see below | Claude's `model`, `context_tokens`, `max_output_tokens`, `effort` |
+| `[reviewers.mistral]` | – | alternative to the three top-level keys above (not both) |
 | `reference_docs` | `[]` | `{ path, role, required = true, max_chars = 100000 }` |
 | `generated_files` / `generated_suffixes` | `[]` | not sent, only named |
 | `extra_binary_suffixes` | `[]` | added to the built-in list |
@@ -108,6 +120,28 @@ Unknown keys are errors, so typos fail loudly.
 | `chars_per_token` | `3.0` | sizes the context budget (1.5–4.5); lower it if the model reports an oversized request |
 | `[[sections]]` | – (≥ 1) | `key`, `title`, `checklist`, `security = false`, `reference = false`, `labels` (4 strings) |
 | `[related]` | off | `tests`, `imports`, `nearby` (each `false`), `max_chars = 200000`, `max_file_chars = 40000`, `max_files = 30`, `[[related.rules]]` with `when` and `send` |
+
+### Reviewers (providers)
+
+The top-level `model`, `context_tokens` and `max_output_tokens` are Mistral's.
+Claude has its own table; without it, Claude's defaults apply:
+
+```toml
+[reviewers.anthropic]
+model = "claude-opus-5-5"     # default; or "claude-fable-5-2", "claude-sonnet-5-5", ...
+max_output_tokens = 32000     # default; thinking counts toward it
+# effort = "high"             # low | medium | high | xhigh | max; omitted = model default
+# context_tokens = 300000     # cap the budget below the 1M window to bound cost
+```
+
+The project, sections, reference docs and related context are shared: both
+reviewers get the same prompt and the same checklist. Claude's reply is held to
+the review's JSON schema (structured outputs). Each provider keeps its own
+comment, headed "AI review (Mistral)" or "AI review (Claude)".
+
+Cost: Claude models have a 1M-token window, so the budget allows ~2.9M
+characters before anything is trimmed. Ordinary PRs are far below that; set
+`context_tokens` lower to cap what a very large PR can send.
 
 ### Related context
 
@@ -155,7 +189,8 @@ TypeScript repository, about 185k characters of related files on top of 380k.
 ### Context budget
 
 The budget is derived from the model: `(context_tokens − max_output_tokens) ×
-chars_per_token` characters, ≈ 743k for Mistral Large 3. Real reviews measured
+chars_per_token` characters, ≈ 743k for Mistral Large 3 and ≈ 2.9M for
+Claude's 1M-token models. Real reviews measured
 about 3.6 characters per token; the default of 3 leaves headroom for text that
 tokenizes worse.
 
@@ -170,12 +205,14 @@ skipped" comment instead, which also replaces an older, now stale review.
 
 ### Failures
 
-Errors fail the run with an `::error::` annotation: missing or revoked
-`MISTRAL_API_KEY`, missing permissions, an invalid config, a cut-off reply.
+Errors fail the run with an `::error::` annotation: a revoked or invalid API
+key, missing permissions, an invalid config, a cut-off reply.
 GitHub calls are retried on 429/5xx/network errors (2/4/8 s, honouring
-`Retry-After`); Mistral gets one retry on 429/5xx, never after a timeout (the
+`Retry-After`); the model API gets one retry on 429/5xx (Anthropic's 529
+"overloaded" included), never after a timeout (the
 request may already have been billed), and no retry that can't finish inside
-the job's 15 minutes.
+the job's 15 minutes. An API key that is not set at all is not an error: it
+means that reviewer is off.
 
 ## Try it locally
 
@@ -186,6 +223,8 @@ GITHUB_TOKEN=$(gh auth token) python3 ai_review.py --repo OWNER/REPO --pr 42 --d
 # test a config change before merging it, and look at the whole prompt:
 GITHUB_TOKEN=$(gh auth token) python3 ai_review.py --repo OWNER/REPO --pr 42 \
     --dry-run --config path/to/ai-review.toml --dump /tmp/prompt.txt
+# the budget and model of the Claude review:
+GITHUB_TOKEN=$(gh auth token) python3 ai_review.py --repo OWNER/REPO --pr 42 --dry-run --provider anthropic
 ```
 
 ## Development

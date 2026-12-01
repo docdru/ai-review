@@ -3,8 +3,8 @@
 # effect after they are merged. Try a change first with
 #   python3 ai_review.py --repo owner/name --pr N --dry-run --config this.toml
 
-# Pinned model. Known models get their context budget automatically; for any
-# other model also set `context_tokens` (its context window).
+# Pinned Mistral model. Known models get their context budget automatically;
+# for any other model also set `context_tokens` (its context window).
 model = "mistral-large-2512"
 
 # Who the reviewer works for, in one or two sentences ("You are a senior
@@ -31,6 +31,14 @@ generated_files = ["uv.lock"]
 generated_suffixes = []
 # Added to the built-in binary list (images, fonts, archives, audio/video ...).
 extra_binary_suffixes = []
+
+# Optional: the Claude reviewer (runs when ANTHROPIC_API_KEY is set). Without
+# this table it uses claude-opus-5-5 with the defaults below.
+# [reviewers.anthropic]
+# model = "claude-opus-5-5"   # or "claude-fable-5-2", "claude-sonnet-5-5", ...
+# max_output_tokens = 32000   # thinking counts toward it
+# effort = "high"             # low | medium | high | xhigh | max
+# context_tokens = 300000     # cap the 1M window to bound the cost of huge PRs
 
 # Optional: unchanged files that help judge the change. Off unless switched on
 # here. They only use room the PR left free; what does not fit is named.

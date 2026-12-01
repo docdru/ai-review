@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.3.0 – 2026-12-01
+
+- **Claude as a second reviewer (`provider: anthropic`).** The action now
+  reviews with Mistral or with Claude through the Anthropic Messages API. Both
+  get the same prompt, sections and context; Claude's reply is held to the
+  review's JSON schema (structured outputs). Known Claude models
+  (`claude-fable-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5`,
+  `claude-haiku-5-5`) get their 1M-token budget automatically.
+- **Configured per provider.** `[reviewers.anthropic]` sets Claude's `model`
+  (default `claude-opus-5-5`), `max_output_tokens` (default 32,000; thinking
+  counts toward it), `effort` and `context_tokens`. Mistral keeps the
+  top-level keys, or `[reviewers.mistral]` instead. Unknown keys in any
+  reviewer table are errors in every run.
+- **A reviewer runs only where its key is set.** `mistral-api-key` is no
+  longer required. If the selected provider's key is empty, the run ends green
+  with a notice and posts nothing. The example workflow runs one matrix job
+  per provider, so a repository switches a reviewer on by adding its secret.
+  **Change:** a missing `MISTRAL_API_KEY` used to fail the run; it now skips
+  the Mistral review. A revoked or invalid key still fails.
+- **One comment per provider.** Claude's comment has its own marker; the
+  Mistral comment keeps the 1.x marker, so existing comments are still
+  updated. Headings now name the provider: "AI review (Mistral)",
+  "AI review (Claude)".
+- Anthropic's 529 "overloaded" is retried once like other 5xx; a cut-off
+  (`max_tokens`, context window) or refused reply fails with a clear error.
+- `--provider` for local dry runs.
+
 ## 1.2.0 – 2026-11-20
 
 - **Related context (`[related]`, off by default).** Until now the reviewer saw

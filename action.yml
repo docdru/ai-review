@@ -1,14 +1,23 @@
-name: AI PR review (Mistral)
+name: AI PR review
 description: >-
-  Reviews a pull request with the Mistral API, guided by the repository's
-  .github/ai-review.toml, and posts the result as one PR comment that is
-  updated on every push.
+  Reviews a pull request with Mistral or Claude, guided by the repository's
+  .github/ai-review.toml, and posts the result as one PR comment per provider
+  that is updated on every push. A provider without an API key is skipped.
 author: docdru
 
 inputs:
+  provider:
+    description: Which reviewer this step runs, mistral or anthropic.
+    required: false
+    default: mistral
   mistral-api-key:
-    description: Mistral API key (pass a repository secret).
-    required: true
+    description: Mistral API key (pass a repository secret). Empty = the Mistral review is off.
+    required: false
+    default: ""
+  anthropic-api-key:
+    description: Anthropic API key (pass a repository secret). Empty = the Claude review is off.
+    required: false
+    default: ""
   github-token:
     description: Token to read the PR and post the comment (needs contents read, pull-requests write).
     required: false
@@ -29,6 +38,8 @@ runs:
       env:
         GITHUB_TOKEN: ${{ inputs.github-token }}
         MISTRAL_API_KEY: ${{ inputs.mistral-api-key }}
+        ANTHROPIC_API_KEY: ${{ inputs.anthropic-api-key }}
+        AI_REVIEW_PROVIDER: ${{ inputs.provider }}
         AI_REVIEW_CONFIG: ${{ inputs.config }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
       run: python3 "$GITHUB_ACTION_PATH/ai_review.py"

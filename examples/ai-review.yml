@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   review:
-    name: AI review (Mistral)
+    name: AI review (${{ matrix.provider }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -33,8 +33,18 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository &&
       contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.pull_request.author_association) &&
       github.event.pull_request.user.type != 'Bot'
+    # One job per reviewer, in parallel, each with its own comment. A reviewer
+    # whose secret is not set ends green with a notice and posts nothing, so
+    # add or remove a secret to switch it on or off. Remove a provider here if
+    # the repository should never use it.
+    strategy:
+      fail-fast: false
+      matrix:
+        provider: [mistral, anthropic]
     steps:
       # No checkout: the action reads everything through the API.
       - uses: docdru/ai-review@SHA # vX.Y.Z (Dependabot keeps the pin current)
         with:
+          provider: ${{ matrix.provider }}
           mistral-api-key: ${{ secrets.MISTRAL_API_KEY }}
+          anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}

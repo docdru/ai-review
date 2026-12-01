@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
-"""AI pull-request review with the Mistral API, configured per repository.
+"""AI pull-request review with Mistral or Claude, configured per repository.
 
 Reads the repository's review config (``.github/ai-review.toml``) at the PR's
 base commit, gathers the diff (one header per file), the full contents of the
 changed files, the PR description and the configured reference documents at
-the PR's head commit, asks Mistral for a structured review and posts it as one
+the PR's head commit, asks the model for a structured review and posts it as one
 PR comment. On new pushes the same comment is edited instead of adding more.
+
+Providers: Mistral (default) and Anthropic (Claude). One run reviews with one
+provider (``--provider`` / ``$AI_REVIEW_PROVIDER``); each provider keeps its own
+comment. A provider whose API key is not set is skipped without an error, so a
+repository turns a reviewer on just by adding its secret.
 
 Everything from the PR is read as *text* through the GitHub REST API; nothing
 from the PR is checked out, installed, imported or executed. Standard library
@@ -23,8 +28,8 @@ surfaced as an Actions warning and as a notice in the review. A PR that can't
 be reviewed meaningfully (too many files, a huge diff) gets a "skipped" comment
 instead, so an older review never looks current.
 
-Errors are fatal (the run turns red), so a missing or revoked
-MISTRAL_API_KEY is noticed immediately.
+Errors are fatal (the run turns red), so a revoked or invalid API key is
+noticed immediately. A key that is not set at all means "this reviewer is off".
 
 Local dry run (builds the prompt, calls nothing, posts nothing):
     GITHUB_TOKEN=$(gh auth token) python3 ai_review.py \\
@@ -52,10 +57,12 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, NoReturn
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 GH_API = "https://api.github.com"
 MISTRAL_URL = "https://api.mistral.ai/v1/chat/completions"
+ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
+ANTHROPIC_VERSION = "2023-06-01"
 BOT_LOGIN = "github-actions[bot]"  # author of comments posted with GITHUB_TOKEN
 DEFAULT_CONFIG_PATH = ".github/ai-review.toml"
 
@@ -64,8 +71,23 @@ DEFAULT_CONFIG_PATH = ".github/ai-review.toml"
 # than "-latest", so window, output limit and price don't change silently.
 KNOWN_MODELS = {
     "mistral-large-2512": 256_000,  # Mistral Large 3 (Dec 2025)
+    "claude-fable-5-2": 1_000_000,
+    "claude-opus-5-5": 1_000_000,
+    "claude-sonnet-5-5": 1_000_000,
+    "claude-haiku-5-5": 1_000_000,
 }
 DEFAULT_MAX_OUTPUT_TOKENS = 8_192
+
+# Providers. The config's top-level `model`, `context_tokens` and
+# `max_output_tokens` are Mistral's (as before 1.3); `[reviewers.<provider>]`
+# sets them per provider. Claude models always think before they answer, and
+# thinking counts toward max_tokens, so they get more output room by default.
+PROVIDERS = ("mistral", "anthropic")
+PROVIDER_NAMES = {"mistral": "Mistral", "anthropic": "Claude"}
+API_KEY_ENV = {"mistral": "MISTRAL_API_KEY", "anthropic": "ANTHROPIC_API_KEY"}
+DEFAULT_MODELS = {"mistral": "mistral-large-2512", "anthropic": "claude-opus-5-5"}
+DEFAULT_OUTPUT_TOKENS = {"mistral": DEFAULT_MAX_OUTPUT_TOKENS, "anthropic": 32_000}
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
 # Characters per token used to size the budget. Real reviews measured ~3.6
 # (code, Markdown, JSON); 3 leaves ~20% headroom for text that tokenizes worse
 # (non-English prose, minified code). Configurable as `chars_per_token`.
@@ -112,12 +134,15 @@ LEGACY_SEVERITY = {"critical": "P0", "high": "P1", "medium": "P2", "low": "P3"}
 SEVERITY_ICONS = {"P0": "🔴", "P1": "🟠", "P2": "🟡", "P3": "⚪"}
 
 # Retries. GitHub: 429/5xx/network errors, backoff 2, 4, 8 s (Retry-After wins,
-# capped). Mistral: one retry on 429/5xx; a *timeout* is never retried, since
-# the request may still have been processed and billed.
+# capped). Model APIs: one retry on 429/5xx (Anthropic's 529 "overloaded"
+# included); a *timeout* is never retried, since the request may still have
+# been processed and billed.
 GH_ATTEMPTS = 4
 GH_TIMEOUT = 60
 MISTRAL_ATTEMPTS = 2
 MISTRAL_TIMEOUT = 300
+ANTHROPIC_ATTEMPTS = 2
+ANTHROPIC_TIMEOUT = 600  # thinking on a large PR takes a while
 MAX_RETRY_DELAY = 60
 # The job has `timeout-minutes: 15`; stop starting work that can't finish in it.
 DEFAULT_DEADLINE_SECONDS = 14 * 60
@@ -202,9 +227,11 @@ SURPRISES = Section(
 class Config:
     project: str
     sections: list[Section]
+    provider: str = "mistral"
     model: str = "mistral-large-2512"
     context_tokens: int = 0
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
+    effort: str = ""  # Claude only; "" = the model's default
     instructions: str = ""
     reference_docs: list[ReferenceDoc] = field(default_factory=list)
     generated_files: tuple[str, ...] = ()
@@ -227,8 +254,10 @@ class Config:
 _TOP_KEYS = {
     "project", "sections", "model", "context_tokens", "max_output_tokens", "instructions",
     "reference_docs", "generated_files", "generated_suffixes", "extra_binary_suffixes",
-    "max_files", "max_file_chars", "chars_per_token", "related",
+    "max_files", "max_file_chars", "chars_per_token", "related", "reviewers",
 }  # fmt: skip
+_REVIEWER_KEYS = {"model", "context_tokens", "max_output_tokens", "effort"}
+_MODEL_KEYS = ("model", "context_tokens", "max_output_tokens")
 _SECTION_KEYS = {"key", "title", "checklist", "reference", "labels", "security"}
 _DOC_KEYS = {"path", "role", "required", "max_chars"}
 _RELATED_KEYS = {"tests", "imports", "nearby", "rules", "max_chars", "max_file_chars", "max_files"}
@@ -285,13 +314,57 @@ def parse_related(raw: Any) -> Related:
     return related
 
 
-def parse_config(text: str, source: str = DEFAULT_CONFIG_PATH) -> Config:
-    """Parse and validate the TOML config. Unknown keys are errors (typos)."""
+def parse_reviewer(raw: dict[str, Any], provider: str) -> tuple[str, int, int, str]:
+    """(model, context_tokens, max_output_tokens, effort) for one provider.
+
+    Mistral reads the top-level keys (the 1.x layout) or `[reviewers.mistral]`,
+    not both; other providers read only their `[reviewers.<provider>]` table.
+    Missing values fall back to the provider's defaults."""
+    tables = _expect(raw.get("reviewers", {}), dict, "reviewers")
+    table = _expect(tables.get(provider, {}), dict, f"reviewers.{provider}")
+    where = f"reviewers.{provider}"
+    if provider == "mistral":
+        both = [k for k in _MODEL_KEYS if k in raw and k in table]
+        if both:
+            raise ReviewError(
+                f"config: {', '.join(both)} set both at the top level and in [reviewers.mistral] -- keep one"
+            )
+        table = {**{k: raw[k] for k in _MODEL_KEYS if k in raw}, **table}
+        where = "model settings"
+    model = _expect(table.get("model", DEFAULT_MODELS[provider]), str, f"{where}: model")
+    context = _expect(
+        table.get("context_tokens", KNOWN_MODELS.get(model, 0)), int, f"{where}: context_tokens"
+    )
+    if context <= 0:
+        raise ReviewError(
+            f"config: model {model!r} is not known to this action -- set `context_tokens` "
+            f"(its context window) so the context budget can be sized for it"
+        )
+    out = _expect(
+        table.get("max_output_tokens", DEFAULT_OUTPUT_TOKENS[provider]), int, f"{where}: max_output_tokens"
+    )
+    effort = _expect(table.get("effort", ""), str, f"{where}: effort")
+    if effort and (provider != "anthropic" or effort not in EFFORTS):
+        raise ReviewError(
+            f"config: {where}: effort is for [reviewers.anthropic] only, one of {', '.join(EFFORTS)}"
+        )
+    return model, context, out, effort
+
+
+def parse_config(text: str, source: str = DEFAULT_CONFIG_PATH, provider: str = "mistral") -> Config:
+    """Parse and validate the TOML config for one provider's review. Unknown
+    keys are errors (typos), in every provider's table, not only the one used."""
+    if provider not in PROVIDERS:
+        raise ReviewError(f"unknown provider {provider!r} -- use one of: {', '.join(PROVIDERS)}")
     try:
         raw = tomllib.loads(text)
     except tomllib.TOMLDecodeError as exc:
         raise ReviewError(f"config {source} is not valid TOML: {exc}") from exc
     _unknown(set(raw), _TOP_KEYS, "the top level")
+    reviewers = _expect(raw.get("reviewers", {}), dict, "reviewers")
+    _unknown(set(reviewers), set(PROVIDERS), "[reviewers]")
+    for name, table in reviewers.items():
+        _unknown(set(_expect(table, dict, f"reviewers.{name}")), _REVIEWER_KEYS, f"reviewers.{name}")
 
     if not str(raw.get("project", "")).strip():
         raise ReviewError("config: `project` (what the repository is) is required")
@@ -344,21 +417,17 @@ def parse_config(text: str, source: str = DEFAULT_CONFIG_PATH) -> Config:
             )
         )
 
-    model = _expect(raw.get("model", "mistral-large-2512"), str, "model")
-    context = _expect(raw.get("context_tokens", KNOWN_MODELS.get(model, 0)), int, "context_tokens")
-    if context <= 0:
-        raise ReviewError(
-            f"config: model {model!r} is not known to this action -- set `context_tokens` "
-            f"(its context window) so the context budget can be sized for it"
-        )
+    for name in reviewers:  # report a bad table in every provider's run
+        parse_reviewer(raw, name)
+    model, context, max_output, effort = parse_reviewer(raw, provider)
     cfg = Config(
         project=_expect(raw["project"], str, "project").strip(),
         sections=sections,
+        provider=provider,
         model=model,
         context_tokens=context,
-        max_output_tokens=_expect(
-            raw.get("max_output_tokens", DEFAULT_MAX_OUTPUT_TOKENS), int, "max_output_tokens"
-        ),
+        max_output_tokens=max_output,
+        effort=effort,
         instructions=_expect(raw.get("instructions", ""), str, "instructions").strip(),
         reference_docs=docs,
         generated_files=_str_list(raw, "generated_files"),
@@ -1341,6 +1410,56 @@ class Reply:
     completion_tokens: int | None = None
 
 
+def _post_model(
+    cfg: Config, url: str, headers: dict[str, str], payload: dict[str, Any], timeout: int, attempts: int
+) -> dict[str, Any]:
+    """POST to a model API; the parsed JSON body, or a clear ReviewError."""
+    name, key_env = PROVIDER_NAMES[cfg.provider], API_KEY_ENV[cfg.provider]
+    try:
+        status, _, body = request(
+            "POST", url, headers, json.dumps(payload).encode(),
+            timeout=timeout, attempts=attempts, retry_timeouts=False,
+        )  # fmt: skip
+    except OSError as exc:
+        raise ReviewError(
+            f"{name} API request failed ({exc}) -- not retried after a timeout, since the "
+            f"request may still have been processed and billed"
+        ) from exc
+    text = body.decode("utf-8", "replace")
+    if status in (401, 403):
+        raise ReviewError(
+            f"{name} API returned {status} -- {key_env} is missing, revoked or invalid. "
+            f"Response: {text[:500]}"
+        )
+    if status == 429:
+        raise ReviewError(f"{name} API rate limit (429), also after retrying: {text[:500]}")
+    if status in (400, 404):
+        raise ReviewError(
+            f"{name} API returned {status} (malformed or oversized request, or unknown model "
+            f"{cfg.model!r}?): {text[:500]}"
+        )
+    if status >= 400:
+        raise ReviewError(f"{name} API returned {status}: {text[:500]}")
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ReviewError(f"{name} returned an unparseable response ({exc}): {text[:500]}") from exc
+    if not isinstance(data, dict):
+        raise ReviewError(f"{name} returned an unparseable response: {text[:500]}")
+    return data
+
+
+def _parse_review(cfg: Config, content: str, raw: str) -> dict[str, Any]:
+    name = PROVIDER_NAMES[cfg.provider]
+    try:
+        review = json.loads(content)
+    except json.JSONDecodeError as exc:
+        raise ReviewError(f"{name} returned an unparseable review ({exc}): {raw[:500]}") from exc
+    if not isinstance(review, dict):
+        raise ReviewError(f"{name} returned JSON that is not an object: {raw[:500]}")
+    return review
+
+
 def call_mistral(cfg: Config, api_key: str, system: str, user: str) -> Reply:
     payload = {
         "model": cfg.model,
@@ -1354,50 +1473,97 @@ def call_mistral(cfg: Config, api_key: str, system: str, user: str) -> Reply:
         "Content-Type": "application/json",
         "Accept": "application/json",
     }
+    data = _post_model(cfg, MISTRAL_URL, headers, payload, MISTRAL_TIMEOUT, MISTRAL_ATTEMPTS)
+    raw = json.dumps(data)
     try:
-        status, _, body = request(
-            "POST", MISTRAL_URL, headers, json.dumps(payload).encode(),
-            timeout=MISTRAL_TIMEOUT, attempts=MISTRAL_ATTEMPTS, retry_timeouts=False,
-        )  # fmt: skip
-    except OSError as exc:
-        raise ReviewError(
-            f"Mistral API request failed ({exc}) -- not retried after a timeout, since the "
-            f"request may still have been processed and billed"
-        ) from exc
-    text = body.decode("utf-8", "replace")
-    if status in (401, 403):
-        raise ReviewError(
-            f"Mistral API returned {status} -- MISTRAL_API_KEY is missing, revoked or invalid. "
-            f"Response: {text[:500]}"
-        )
-    if status == 429:
-        raise ReviewError(f"Mistral API rate limit (429), also after retrying: {text[:500]}")
-    if status == 400:
-        raise ReviewError(
-            f"Mistral API returned 400 (malformed or oversized request, or unknown model "
-            f"{cfg.model!r}?): {text[:500]}"
-        )
-    if status >= 400:
-        raise ReviewError(f"Mistral API returned {status}: {text[:500]}")
-    try:
-        data = json.loads(text)
         choice = data["choices"][0]
-    except (json.JSONDecodeError, KeyError, IndexError, TypeError) as exc:
-        raise ReviewError(f"Mistral returned an unparseable response ({exc}): {text[:500]}") from exc
+        content = choice["message"]["content"]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise ReviewError(f"Mistral returned an unparseable response ({exc}): {raw[:500]}") from exc
     # "length" = max_tokens reached, "model_length" = context window full
     if choice.get("finish_reason") in ("length", "model_length"):
         raise ReviewError(
             f"Mistral's reply was cut off (finish_reason={choice['finish_reason']}) and is "
             f"incomplete JSON -- raise max_output_tokens in the config or split the PR"
         )
-    try:
-        review = json.loads(choice["message"]["content"])
-    except (json.JSONDecodeError, KeyError, TypeError) as exc:
-        raise ReviewError(f"Mistral returned an unparseable review ({exc}): {text[:500]}") from exc
-    if not isinstance(review, dict):
-        raise ReviewError(f"Mistral returned JSON that is not an object: {text[:500]}")
+    if not isinstance(content, str):
+        raise ReviewError(f"Mistral returned an unparseable review: {raw[:500]}")
     usage = data.get("usage") or {}
-    return Reply(review, usage.get("prompt_tokens"), usage.get("completion_tokens"))
+    return Reply(_parse_review(cfg, content, raw), usage.get("prompt_tokens"), usage.get("completion_tokens"))
+
+
+def review_schema(cfg: Config) -> dict[str, Any]:
+    """JSON schema of the review, for providers that enforce one (Claude's
+    structured outputs). Same shape the system prompt describes."""
+    text = {"type": "string"}
+    finding = {
+        "type": "object",
+        "properties": {
+            "severity": {"type": "string", "enum": list(SEVERITIES)},
+            "file": text,
+            "line": {"type": "integer"},
+            "quote": text,
+            "reference": text,
+            "issue": text,
+            "suggestion": text,
+        },
+        "required": ["severity", "issue"],
+        "additionalProperties": False,
+    }
+    keys = [s.key for s in cfg.all_sections]
+    return {
+        "type": "object",
+        "properties": {"summary": text, **{k: {"type": "array", "items": finding} for k in keys}},
+        "required": ["summary", *keys],
+        "additionalProperties": False,
+    }
+
+
+def call_anthropic(cfg: Config, api_key: str, system: str, user: str) -> Reply:
+    """Claude via the Messages API. The JSON shape is enforced with structured
+    outputs. No temperature: current Claude models always think first, and
+    `effort` (optional) is the knob for how much."""
+    output: dict[str, Any] = {"format": {"type": "json_schema", "schema": review_schema(cfg)}}
+    if cfg.effort:
+        output["effort"] = cfg.effort
+    payload = {
+        "model": cfg.model,
+        "max_tokens": cfg.max_output_tokens,
+        "system": system,
+        "messages": [{"role": "user", "content": user}],
+        "output_config": output,
+    }
+    headers = {
+        "x-api-key": api_key,
+        "anthropic-version": ANTHROPIC_VERSION,
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    data = _post_model(cfg, ANTHROPIC_URL, headers, payload, ANTHROPIC_TIMEOUT, ANTHROPIC_ATTEMPTS)
+    raw = json.dumps(data)
+    stop = data.get("stop_reason")
+    if stop in ("max_tokens", "model_context_window_exceeded"):
+        raise ReviewError(
+            f"Claude's reply was cut off (stop_reason={stop}) and is incomplete JSON -- raise "
+            f"max_output_tokens in [reviewers.anthropic] (thinking counts toward it) or split the PR"
+        )
+    if stop == "refusal":
+        raise ReviewError(f"Claude declined to review this PR (stop_reason=refusal): {raw[:500]}")
+    blocks = data.get("content")
+    if not isinstance(blocks, list):
+        raise ReviewError(f"Claude returned an unparseable response: {raw[:500]}")
+    content = "".join(
+        b["text"]
+        for b in blocks
+        if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
+    )
+    usage = data.get("usage") or {}
+    return Reply(_parse_review(cfg, content, raw), usage.get("input_tokens"), usage.get("output_tokens"))
+
+
+def call_model(cfg: Config, api_key: str, system: str, user: str) -> Reply:
+    call = call_anthropic if cfg.provider == "anthropic" else call_mistral
+    return call(cfg, api_key, system, user)
 
 
 # ---------------------------------------------------------------------------
@@ -1405,9 +1571,11 @@ def call_mistral(cfg: Config, api_key: str, system: str, user: str) -> Reply:
 # ---------------------------------------------------------------------------
 
 
-def marker(repo: str) -> str:
-    """Hidden marker that identifies the bot's comment on a PR."""
-    return f"<!-- {repo.rsplit('/', maxsplit=1)[-1]}-ai-review -->"
+def marker(repo: str, provider: str = "mistral") -> str:
+    """Hidden marker that identifies the bot's comment on a PR, one per
+    provider. Mistral keeps the 1.x marker, so existing comments are updated."""
+    suffix = "" if provider == "mistral" else f"-{provider}"
+    return f"<!-- {repo.rsplit('/', maxsplit=1)[-1]}-ai-review{suffix} -->"
 
 
 def neutralize_mentions(text: str) -> str:
@@ -1535,7 +1703,7 @@ def render_review(
     tally = ", ".join(f"{n} × {lvl}" for lvl, n in counts.items() if n) or "no findings"
 
     lines = [
-        f"## 🤖 AI review -- `{head_sha[:7]}`",
+        f"## 🤖 AI review ({PROVIDER_NAMES[cfg.provider]}) -- `{head_sha[:7]}`",
         f"**Verdict:** {icon} `{verdict_text}` ({tally})",
         "",
     ]
@@ -1567,26 +1735,30 @@ def render_review(
         usage = f", {reply.prompt_tokens:,} in / {reply.completion_tokens:,} out tokens"
     lines.append(
         f"<sub>Automated review by [docdru/ai-review](https://github.com/docdru/ai-review) "
-        f"v{__version__} with Mistral (`{cfg.model}`{usage}). It can be wrong: verify findings "
-        f"before acting on them. Updated on every push."
+        f"v{__version__} with {PROVIDER_NAMES[cfg.provider]} (`{cfg.model}`{usage}). It can be wrong: "
+        f"verify findings before acting on them. Updated on every push."
         + (f" Related context: {related_summary}." if related_summary else "")
         + "</sub>"
     )
-    return marker(repo) + "\n" + neutralize_mentions("\n".join(lines))
+    return marker(repo, cfg.provider) + "\n" + neutralize_mentions("\n".join(lines))
 
 
-def render_skip(repo: str, skip: Skip, notices: Notices) -> str:
-    lines = [f"## 🤖 AI review skipped -- `{skip.head_sha[:7]}`", "", f"No review: {skip.reason}."]
+def render_skip(repo: str, skip: Skip, notices: Notices, provider: str = "mistral") -> str:
+    lines = [
+        f"## 🤖 AI review ({PROVIDER_NAMES[provider]}) skipped -- `{skip.head_sha[:7]}`",
+        "",
+        f"No review: {skip.reason}.",
+    ]
     if notices.items:
         lines += ["", *[f"- {n}" for n in notices.items]]
     lines += ["", f"<sub>[docdru/ai-review](https://github.com/docdru/ai-review) v{__version__}</sub>"]
-    return marker(repo) + "\n" + neutralize_mentions("\n".join(lines))
+    return marker(repo, provider) + "\n" + neutralize_mentions("\n".join(lines))
 
 
-def post_comment(gh: GitHub, pr_number: int, body: str) -> None:
+def post_comment(gh: GitHub, pr_number: int, body: str, provider: str = "mistral") -> None:
     """Create the bot's comment, or edit its newest one. Marker AND author must
     match, so a comment someone else seeded with the marker is never edited."""
-    mark = marker(gh.repo)
+    mark = marker(gh.repo, provider)
     mine = [
         c
         for c in gh.paginate(f"/repos/{gh.repo}/issues/{pr_number}/comments")
@@ -1603,13 +1775,15 @@ def post_comment(gh: GitHub, pr_number: int, body: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-def load_config(gh: GitHub, pr: dict[str, Any], path: str, local: str | None, notices: Notices) -> Config:
+def load_config(
+    gh: GitHub, pr: dict[str, Any], path: str, local: str | None, notices: Notices, provider: str = "mistral"
+) -> Config:
     """The config from the PR's base commit (so a PR can't rewrite its own
     review instructions). Bootstrap: if the base has none yet, the PR's own
     config is used, with a notice. `local` (a file path) overrides both."""
     if local:
         with open(local, encoding="utf-8") as fh:
-            return parse_config(fh.read(), local)
+            return parse_config(fh.read(), local, provider)
     text = gh.read_file(path, pr["base"]["sha"])
     if text is None:
         text = gh.read_file(path, pr["head"]["sha"])
@@ -1619,7 +1793,7 @@ def load_config(gh: GitHub, pr: dict[str, Any], path: str, local: str | None, no
                 f"(see https://github.com/docdru/ai-review#configuration)"
             )
         notices.warn(f"{path} is new in this PR; the PR's own version was used")
-    return parse_config(text, path)
+    return parse_config(text, path, provider)
 
 
 def print_dry_run(repo: str, cfg: Config, ctx: Context, system: str, notices: Notices) -> None:
@@ -1630,7 +1804,7 @@ def print_dry_run(repo: str, cfg: Config, ctx: Context, system: str, notices: No
         print(f"  {name:<15} {len(text):>9,} chars")
     print(
         f"  {'total':<15} {total:>9,} chars (budget {cfg.max_total_chars:,}, "
-        f"~{total // 4:,}-{total // 3:,} tokens, model {cfg.model})"
+        f"~{total // 4:,}-{total // 3:,} tokens, {PROVIDER_NAMES[cfg.provider]} model {cfg.model})"
     )
     print(f"  changed files: {len(ctx.changed_files)}, generated: {', '.join(ctx.generated) or 'none'}")
     if ctx.related_summary:
@@ -1645,13 +1819,20 @@ def run(argv: list[str] | None = None, env: dict[str, str] | None = None) -> Non
     ap.add_argument("--pr", type=int, help="PR number (default: $PR_NUMBER)")
     ap.add_argument("--repo", help="owner/name (default: $GITHUB_REPOSITORY)")
     ap.add_argument("--config", metavar="FILE", help="use a local config file (testing)")
+    ap.add_argument(
+        "--provider", choices=PROVIDERS, help="model provider (default: $AI_REVIEW_PROVIDER or mistral)"
+    )
     ap.add_argument("--dry-run", action="store_true", help="build the prompt; call and post nothing")
     ap.add_argument("--dump", metavar="FILE", help="with --dry-run: write the full prompt to FILE")
     args = ap.parse_args(argv)
 
     repo = args.repo or env.get("GITHUB_REPOSITORY", "")
     token = env.get("GITHUB_TOKEN") or env.get("GH_TOKEN", "")
-    api_key = env.get("MISTRAL_API_KEY", "")
+    provider = args.provider or env.get("AI_REVIEW_PROVIDER") or "mistral"
+    if provider not in PROVIDERS:
+        raise ReviewError(f"unknown provider {provider!r} -- use one of: {', '.join(PROVIDERS)}")
+    key_env = API_KEY_ENV[provider]
+    api_key = env.get(key_env, "")
     pr_number = args.pr or int(env.get("PR_NUMBER") or 0)
     config_path = env.get("AI_REVIEW_CONFIG") or DEFAULT_CONFIG_PATH
     if not repo:
@@ -1661,22 +1842,24 @@ def run(argv: list[str] | None = None, env: dict[str, str] | None = None) -> Non
     if not pr_number:
         raise ReviewError("no PR number -- run in a pull_request event, or pass --pr N")
     if not api_key and not args.dry_run:
-        raise ReviewError(
-            "MISTRAL_API_KEY is not set -- add the repository secret "
-            "(Settings > Secrets and variables > Actions) and pass it to the action"
+        # Not an error: a reviewer is switched on by giving it a key.
+        print(
+            f"::notice::ai-review: no {key_env} given, so the {PROVIDER_NAMES[provider]} review is off "
+            f"for this repository (add the secret to switch it on)"
         )
+        return
     DEADLINE = CLOCK() + float(env.get("AI_REVIEW_DEADLINE_SECONDS") or DEFAULT_DEADLINE_SECONDS)
 
     gh = GitHub(repo, token)
     notices = Notices()
     pr, _ = gh.get(f"/repos/{repo}/pulls/{pr_number}")
-    cfg = load_config(gh, pr, config_path, args.config, notices)
+    cfg = load_config(gh, pr, config_path, args.config, notices, provider)
     ctx = gather_context(gh, cfg, pr, notices)
 
     if isinstance(ctx, Skip):
         print(f"ai-review: skipped -- {ctx.reason}")
         if not args.dry_run:
-            post_comment(gh, pr_number, render_skip(repo, ctx, notices))
+            post_comment(gh, pr_number, render_skip(repo, ctx, notices, provider), provider)
         return
 
     system, user = build_system_prompt(cfg), build_user_message(ctx)
@@ -1688,10 +1871,13 @@ def run(argv: list[str] | None = None, env: dict[str, str] | None = None) -> Non
             print(f"  prompt written to {args.dump}")
         return
 
-    print(f"ai-review: PR #{pr_number}, model {cfg.model}, {len(system) + len(user):,} chars of context")
-    reply = call_mistral(cfg, api_key, system, user)
+    print(
+        f"ai-review: PR #{pr_number}, {PROVIDER_NAMES[provider]} model {cfg.model}, "
+        f"{len(system) + len(user):,} chars of context"
+    )
+    reply = call_model(cfg, api_key, system, user)
     body = render_review(repo, cfg, reply, ctx.head_sha, notices, user, ctx.related_summary)
-    post_comment(gh, pr_number, body)
+    post_comment(gh, pr_number, body, provider)
     print(f"ai-review: review posted on PR #{pr_number}")
 
 

@@ -57,7 +57,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, NoReturn
 
-__version__ = "1.3.0"
+__version__ = "1.3.1"
 
 GH_API = "https://api.github.com"
 MISTRAL_URL = "https://api.mistral.ai/v1/chat/completions"
@@ -1371,7 +1371,8 @@ Output STRICT JSON only, no markdown fences:
 {schema}
 }}
 Use empty arrays for sections without findings. "line" is the line in the new version of
-the file; omit it if unsure. {reference_rule}"""
+the file; omit it if unsure. A field that does not apply may be omitted or left empty
+("" or 0). {reference_rule}"""
 
 
 def prompt_parts(ctx: Context) -> list[tuple[str, str]]:
@@ -1494,7 +1495,12 @@ def call_mistral(cfg: Config, api_key: str, system: str, user: str) -> Reply:
 
 def review_schema(cfg: Config) -> dict[str, Any]:
     """JSON schema of the review, for providers that enforce one (Claude's
-    structured outputs). Same shape the system prompt describes."""
+    structured outputs). Same shape the system prompt describes.
+
+    Every finding field is required: Anthropic caps a schema at 24 optional
+    properties in total, and five optional fields per finding passed that cap
+    at five sections. A field that does not apply comes back empty ("" or 0),
+    which the comment treats like a missing one."""
     text = {"type": "string"}
     finding = {
         "type": "object",
@@ -1507,7 +1513,7 @@ def review_schema(cfg: Config) -> dict[str, Any]:
             "issue": text,
             "suggestion": text,
         },
-        "required": ["severity", "issue"],
+        "required": ["severity", "file", "line", "quote", "reference", "issue", "suggestion"],
         "additionalProperties": False,
     }
     keys = [s.key for s in cfg.all_sections]

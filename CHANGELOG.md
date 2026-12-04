@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.3.1 – 2026-12-04
+
+- **Fix: Claude review failed with 400 on configs with five or more
+  sections.** Anthropic's structured outputs allow at most 24 optional
+  properties per request, and each section's finding had five optional fields
+  (`file`, `line`, `quote`, `reference`, `suggestion`), so five sections plus
+  "Surprising changes" sent 30. All finding fields are now required in the
+  schema; Claude leaves a field that does not apply empty (`""` or `0`), which
+  the comment treats as missing. Mistral is unchanged.
+
 ## 1.3.0 – 2026-12-01
 
 - **Claude as a second reviewer (`provider: anthropic`).** The action now

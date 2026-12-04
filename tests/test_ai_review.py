@@ -740,6 +740,23 @@ class TestAnthropic(Base):
         self.assertEqual(finding["properties"]["severity"]["enum"], ["P0", "P1", "P2", "P3"])
         self.assertFalse(finding["additionalProperties"])
 
+    def test_schema_has_no_optional_properties(self) -> None:
+        sections = "".join(
+            f'\n[[sections]]\nkey = "s{i}"\ntitle = "S{i}"\nchecklist = "c"\n' for i in range(12)
+        )
+        cfg = ar.parse_config(CONFIG + sections, provider="anthropic")
+        schema = ar.review_schema(cfg)
+
+        def optional(node: object) -> int:
+            if isinstance(node, list):
+                return sum(optional(n) for n in node)
+            if not isinstance(node, dict):
+                return 0
+            own = len(set(node.get("properties", {})) - set(node.get("required", [])))
+            return own + sum(optional(v) for v in node.values())
+
+        self.assertEqual(optional(schema), 0)
+
     def test_no_effort_sent_when_not_configured(self) -> None:
         self.cfg = ar.parse_config(CONFIG, provider="anthropic")
         self.http.on("POST", ar.ANTHROPIC_URL, anthropic_ok(self.review))

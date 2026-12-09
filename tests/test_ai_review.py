@@ -308,6 +308,38 @@ class TestReviewers(unittest.TestCase):
         cfg = ar.parse_config(text)
         self.assertEqual((cfg.model, cfg.context_tokens), ("x", 128_000))
 
+    def test_per_provider_limits(self) -> None:
+        text = (
+            CONFIG
+            + "\n[related]\ntests = true\nmax_chars = 200_000\nmax_files = 30\n"
+            + "\n[reviewers.anthropic]\ncontext_tokens = 200_000\nmax_file_chars = 60_000\n"
+            + "related.max_chars = 60_000\nrelated.max_file_chars = 20_000\n"
+        )
+        claude = ar.parse_config(text, provider="anthropic")
+        self.assertEqual(claude.context_tokens, 200_000)
+        self.assertEqual(claude.max_file_chars, 60_000)
+        rel = claude.related
+        self.assertEqual(
+            (rel.max_chars, rel.max_file_chars, rel.max_files, rel.tests), (60_000, 20_000, 30, True)
+        )
+        # the Mistral run keeps the shared values
+        mistral = ar.parse_config(text)
+        self.assertEqual(mistral.max_file_chars, ar.DEFAULT_MAX_FILE_CHARS)
+        self.assertEqual((mistral.related.max_chars, mistral.related.max_file_chars), (200_000, 40_000))
+
+    def test_per_provider_limit_errors(self) -> None:
+        cases = {
+            r"reviewers.anthropic.related: rules": "related.rules = []\n",
+            "must be positive": "related.max_chars = 0\n",
+            "max_file_chars must be positive": "max_file_chars = -1\n",
+            "must be an integer": "related.max_files = true\n",
+        }
+        for match, table in cases.items():
+            text = CONFIG + "\n[reviewers.anthropic]\n" + table
+            for provider in ar.PROVIDERS:
+                with self.subTest(match, provider=provider), self.assertRaisesRegex(ar.ReviewError, match):
+                    ar.parse_config(text, provider=provider)
+
     def test_errors(self) -> None:
         cases = {
             "set both": CONFIG + '\n[reviewers.mistral]\nmodel = "mistral-large-2512"\n',

@@ -84,6 +84,14 @@ The example workflow runs one job per provider. A job whose key is not set
 ends green with a notice ("the Claude review is off") and posts nothing, so the
 same workflow file fits every repository.
 
+Each provider's job has its own triggers and its own concurrency group. In the
+example, Mistral reviews every push, while Claude, the costlier reviewer,
+reviews only when a PR is opened or marked ready for review, when the label
+`ai-review` is added, or when started by hand (*Actions → AI PR Review → Run
+workflow*, with the PR number). A new push cancels a running review of the same
+provider only, so it never cancels a Claude review. Change the `if:` of a job
+to give its provider other triggers.
+
 Runs for non-draft PRs from branches in the repository by authors with write
 access; fork, bot and draft PRs are skipped. Mark a draft "Ready for review"
 to trigger it.
@@ -97,6 +105,7 @@ to trigger it.
 | `anthropic-api-key` | `""` | pass `${{ secrets.ANTHROPIC_API_KEY }}`; empty = Claude review off |
 | `github-token` | `${{ github.token }}` | needs `contents: read`, `pull-requests: write` |
 | `config` | `.github/ai-review.toml` | path in the calling repository |
+| `pr-number` | the triggering PR | set it for runs without a `pull_request` event, e.g. `workflow_dispatch` |
 
 ## Configuration
 
@@ -110,7 +119,7 @@ Unknown keys are errors, so typos fail loudly.
 | `model` | `mistral-large-2512` | pinned Mistral model |
 | `context_tokens` | known per model | context window; required for models the action doesn't know |
 | `max_output_tokens` | `8192` | room for the reply |
-| `[reviewers.anthropic]` | see below | Claude's `model`, `context_tokens`, `max_output_tokens`, `effort` |
+| `[reviewers.anthropic]` | see below | Claude's `model`, `context_tokens`, `max_output_tokens`, `effort`, and its own size limits |
 | `[reviewers.mistral]` | – | alternative to the three top-level keys above (not both) |
 | `reference_docs` | `[]` | `{ path, role, required = true, max_chars = 100000 }` |
 | `generated_files` / `generated_suffixes` | `[]` | not sent, only named |
@@ -132,7 +141,16 @@ model = "claude-opus-5-5"     # default; or "claude-fable-5-2", "claude-sonnet-5
 max_output_tokens = 32000     # default; thinking counts toward it
 # effort = "high"             # low | medium | high | xhigh | max; omitted = model default
 # context_tokens = 300000     # cap the budget below the 1M window to bound cost
+# max_file_chars = 60000      # per changed file, for this reviewer only
+# related.max_chars = 60000   # related context, for this reviewer only
 ```
+
+A reviewer table may also set size limits for that reviewer only:
+`max_file_chars` and `related.max_chars`, `related.max_file_chars`,
+`related.max_files`. They replace the top-level values in that provider's run
+and leave the other provider's run unchanged, so the costlier reviewer can get
+a smaller context. Which related files are sent (`tests`, `imports`, `nearby`,
+rules) stays shared.
 
 The project, sections, reference docs and related context are shared: both
 reviewers get the same prompt and the same checklist. Claude's reply is held to
@@ -141,7 +159,9 @@ comment, headed "AI review (Mistral)" or "AI review (Claude)".
 
 Cost: Claude models have a 1M-token window, so the budget allows ~2.9M
 characters before anything is trimmed. Ordinary PRs are far below that; set
-`context_tokens` lower to cap what a very large PR can send.
+`context_tokens` lower to cap what a very large PR can send (200,000 caps the
+prompt at about 140k tokens), lower `related.max_chars` in the same table, and
+run Claude on fewer events (see the example workflow).
 
 ### Related context
 

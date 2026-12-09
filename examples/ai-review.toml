@@ -39,6 +39,8 @@ extra_binary_suffixes = []
 # max_output_tokens = 32000   # thinking counts toward it
 # effort = "high"             # low | medium | high | xhigh | max
 # context_tokens = 300000     # cap the 1M window to bound the cost of huge PRs
+# max_file_chars = 60_000     # per changed file, for Claude only
+# related.max_chars = 60_000  # related context, for Claude only
 
 # Optional: unchanged files that help judge the change. Off unless switched on
 # here. They only use room the PR left free; what does not fit is named.

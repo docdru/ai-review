@@ -8,43 +8,85 @@ name: AI PR Review
 # of attacks that `pull_request_target` invites. Fork PRs get no secrets under
 # `pull_request` and are skipped. The action reads all PR content as text
 # through the GitHub API and never runs anything from the PR.
+#
+# Each reviewer has its own job, so each can have its own triggers. Here the
+# cheap reviewer (Mistral) reviews every push; the costlier one (Claude) only
+# reviews when the PR is opened or marked ready, when the label `ai-review` is
+# added, or when started by hand (Actions > AI PR Review > Run workflow).
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number
+        required: true
+        type: number
+      provider:
+        description: Which reviewer
+        required: true
+        type: choice
+        options: [anthropic, mistral, both]
+        default: anthropic
 
 permissions: {}
 
-concurrency:
-  group: ai-review-${{ github.event.pull_request.number }}
-  cancel-in-progress: true # superseded pushes cancel stale reviews
+# No workflow-level concurrency: a push must not cancel a running Claude
+# review. Each job has its own group instead, so a newer run of the same
+# reviewer on the same PR cancels the stale one.
 
 jobs:
-  review:
-    name: AI review (${{ matrix.provider }})
+  mistral:
+    name: AI review (mistral)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: read # PR files, reference docs and the config via the API
       pull-requests: write # create / update the review comment
+    concurrency:
+      group: ai-review-mistral-${{ github.event.pull_request.number || inputs.pr }}
+      cancel-in-progress: true
     # Skip drafts (reviewed once marked ready), fork PRs, bots, and authors
-    # without write access (keeps strangers from spending API credit).
+    # without write access (keeps strangers from spending API credit). A
+    # manual run needs write access already.
     if: >-
-      !github.event.pull_request.draft &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.pull_request.author_association) &&
-      github.event.pull_request.user.type != 'Bot'
-    # One job per reviewer, in parallel, each with its own comment. A reviewer
-    # whose secret is not set ends green with a notice and posts nothing, so
-    # add or remove a secret to switch it on or off. Remove a provider here if
-    # the repository should never use it.
-    strategy:
-      fail-fast: false
-      matrix:
-        provider: [mistral, anthropic]
+      (github.event_name == 'workflow_dispatch' && inputs.provider != 'anthropic') ||
+      (github.event_name == 'pull_request' &&
+       github.event.action != 'labeled' &&
+       !github.event.pull_request.draft &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.pull_request.author_association) &&
+       github.event.pull_request.user.type != 'Bot')
     steps:
       # No checkout: the action reads everything through the API.
       - uses: docdru/ai-review@SHA # vX.Y.Z (Dependabot keeps the pin current)
         with:
-          provider: ${{ matrix.provider }}
+          provider: mistral
+          pr-number: ${{ github.event.pull_request.number || inputs.pr }}
           mistral-api-key: ${{ secrets.MISTRAL_API_KEY }}
+
+  anthropic:
+    name: AI review (anthropic)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: write
+    concurrency:
+      group: ai-review-anthropic-${{ github.event.pull_request.number || inputs.pr }}
+      cancel-in-progress: true
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.provider != 'mistral') ||
+      (github.event_name == 'pull_request' &&
+       (github.event.action == 'opened' || github.event.action == 'ready_for_review' ||
+        (github.event.action == 'labeled' && github.event.label.name == 'ai-review')) &&
+       !github.event.pull_request.draft &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.pull_request.author_association) &&
+       github.event.pull_request.user.type != 'Bot')
+    steps:
+      - uses: docdru/ai-review@SHA # vX.Y.Z (Dependabot keeps the pin current)
+        with:
+          provider: anthropic
+          pr-number: ${{ github.event.pull_request.number || inputs.pr }}
           anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}

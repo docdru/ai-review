@@ -57,7 +57,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, NoReturn
 
-__version__ = "1.3.1"
+__version__ = "1.4.0"
 
 GH_API = "https://api.github.com"
 MISTRAL_URL = "https://api.mistral.ai/v1/chat/completions"
@@ -256,12 +256,14 @@ _TOP_KEYS = {
     "reference_docs", "generated_files", "generated_suffixes", "extra_binary_suffixes",
     "max_files", "max_file_chars", "chars_per_token", "related", "reviewers",
 }  # fmt: skip
-_REVIEWER_KEYS = {"model", "context_tokens", "max_output_tokens", "effort"}
+_REVIEWER_KEYS = {"model", "context_tokens", "max_output_tokens", "effort", "max_file_chars", "related"}
 _MODEL_KEYS = ("model", "context_tokens", "max_output_tokens")
 _SECTION_KEYS = {"key", "title", "checklist", "reference", "labels", "security"}
 _DOC_KEYS = {"path", "role", "required", "max_chars"}
 _RELATED_KEYS = {"tests", "imports", "nearby", "rules", "max_chars", "max_file_chars", "max_files"}
 _RULE_KEYS = {"when", "send"}
+# Size limits a `[reviewers.<provider>]` table may set for that provider only.
+_REVIEWER_RELATED_KEYS = {"max_chars", "max_file_chars", "max_files"}
 
 
 def _expect(value: Any, kind: type | tuple[type, ...], where: str) -> Any:
@@ -351,6 +353,28 @@ def parse_reviewer(raw: dict[str, Any], provider: str) -> tuple[str, int, int, s
     return model, context, out, effort
 
 
+def apply_reviewer_limits(raw: dict[str, Any], provider: str, max_file_chars: int, related: Related) -> int:
+    """Per-provider size limits from `[reviewers.<provider>]`: `max_file_chars`
+    and `related.max_chars` / `max_file_chars` / `max_files` override the
+    top-level values for that provider's review only (e.g. a smaller context
+    for the costlier reviewer). Updates `related` in place; returns the
+    provider's `max_file_chars`."""
+    tables = _expect(raw.get("reviewers", {}), dict, "reviewers")
+    table = _expect(tables.get(provider, {}), dict, f"reviewers.{provider}")
+    where = f"reviewers.{provider}"
+    file_chars: int = _expect(table.get("max_file_chars", max_file_chars), int, f"{where}: max_file_chars")
+    if file_chars <= 0:
+        raise ReviewError(f"config: {where}: max_file_chars must be positive")
+    rel = _expect(table.get("related", {}), dict, f"{where}.related")
+    _unknown(set(rel), _REVIEWER_RELATED_KEYS, f"{where}.related")
+    for key in sorted(rel):
+        value = _expect(rel[key], int, f"{where}.related.{key}")
+        if value <= 0:
+            raise ReviewError(f"config: {where}.related.{key} must be positive")
+        setattr(related, key, value)
+    return file_chars
+
+
 def parse_config(text: str, source: str = DEFAULT_CONFIG_PATH, provider: str = "mistral") -> Config:
     """Parse and validate the TOML config for one provider's review. Unknown
     keys are errors (typos), in every provider's table, not only the one used."""
@@ -417,9 +441,13 @@ def parse_config(text: str, source: str = DEFAULT_CONFIG_PATH, provider: str = "
             )
         )
 
+    max_file_chars = _expect(raw.get("max_file_chars", DEFAULT_MAX_FILE_CHARS), int, "max_file_chars")
     for name in reviewers:  # report a bad table in every provider's run
         parse_reviewer(raw, name)
+        apply_reviewer_limits(raw, name, max_file_chars, parse_related(raw.get("related", {})))
     model, context, max_output, effort = parse_reviewer(raw, provider)
+    related = parse_related(raw.get("related", {}))
+    max_file_chars = apply_reviewer_limits(raw, provider, max_file_chars, related)
     cfg = Config(
         project=_expect(raw["project"], str, "project").strip(),
         sections=sections,
@@ -434,11 +462,11 @@ def parse_config(text: str, source: str = DEFAULT_CONFIG_PATH, provider: str = "
         generated_suffixes=_str_list(raw, "generated_suffixes"),
         binary_suffixes=DEFAULT_BINARY_SUFFIXES + _str_list(raw, "extra_binary_suffixes"),
         max_files=_expect(raw.get("max_files", DEFAULT_MAX_FILES), int, "max_files"),
-        max_file_chars=_expect(raw.get("max_file_chars", DEFAULT_MAX_FILE_CHARS), int, "max_file_chars"),
+        max_file_chars=max_file_chars,
         chars_per_token=float(
             _expect(raw.get("chars_per_token", DEFAULT_CHARS_PER_TOKEN), (int, float), "chars_per_token")
         ),
-        related=parse_related(raw.get("related", {})),
+        related=related,
     )
     if isinstance(raw.get("chars_per_token"), bool) or not (
         MIN_CHARS_PER_TOKEN <= cfg.chars_per_token <= MAX_CHARS_PER_TOKEN

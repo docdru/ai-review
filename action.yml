@@ -26,6 +26,12 @@ inputs:
     description: Path of the review config, read from the PR's base commit.
     required: false
     default: .github/ai-review.toml
+  pr-number:
+    description: >-
+      Pull request to review. Defaults to the triggering pull_request event's
+      PR; set it when the review is started another way (workflow_dispatch).
+    required: false
+    default: ${{ github.event.pull_request.number }}
 
 runs:
   using: composite
@@ -41,5 +47,5 @@ runs:
         ANTHROPIC_API_KEY: ${{ inputs.anthropic-api-key }}
         AI_REVIEW_PROVIDER: ${{ inputs.provider }}
         AI_REVIEW_CONFIG: ${{ inputs.config }}
-        PR_NUMBER: ${{ github.event.pull_request.number }}
+        PR_NUMBER: ${{ inputs.pr-number }}
       run: python3 "$GITHUB_ACTION_PATH/ai_review.py"

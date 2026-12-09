@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.4.0 – 2026-12-09
+
+- **Size limits per reviewer.** `[reviewers.<provider>]` may now set
+  `max_file_chars` and `related.max_chars`, `related.max_file_chars`,
+  `related.max_files`. They replace the top-level values in that provider's
+  run only, so the costlier reviewer can get a smaller context while the
+  other keeps the shared one. Together with `context_tokens` in the same
+  table this bounds what one Claude review can cost.
+- **`pr-number` input.** The PR to review; defaults to the triggering
+  `pull_request` event's PR. Set it for reviews started another way, such as
+  `workflow_dispatch`.
+- **Example workflow: one job per provider, each with its own triggers.**
+  Mistral reviews every push; Claude reviews when a PR is opened or marked
+  ready, when the label `ai-review` is added, or when started by hand. Each
+  job has its own concurrency group, so a push cancels a stale review of the
+  same provider and never a running Claude review. Existing workflows keep
+  working unchanged.
+
 ## 1.3.1 – 2026-12-04
 
 - **Fix: Claude review failed with 400 on configs with five or more
